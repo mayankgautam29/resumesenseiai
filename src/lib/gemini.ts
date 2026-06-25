@@ -1,7 +1,16 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import type { AnalysisResult, AnalyzeMode } from "./types";
 
-const MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"] as const;
+/** Ordered by reliability on free tier — lite first (often less congested) */
+const MODELS = [
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
+  "gemini-2.0-flash-001",
+  "gemini-2.5-pro",
+] as const;
+
+const RETRIES_PER_MODEL = 3;
+const RETRY_DELAYS_MS = [2000, 4000, 8000];
 
 const SECTION_TITLES = [
   "User Identity Summary",
@@ -36,30 +45,63 @@ function getClient() {
   return new GoogleGenerativeAI(apiKey);
 }
 
-function isRetryable(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isTransient(err: unknown): boolean {
+  const msg = errorMessage(err);
   return (
-    msg.includes("404") ||
-    msg.includes("not found") ||
+    msg.includes("503") ||
     msg.includes("429") ||
     msg.includes("quota") ||
-    msg.includes("high demand")
+    msg.includes("high demand") ||
+    msg.includes("Service Unavailable") ||
+    msg.includes("UNAVAILABLE") ||
+    msg.includes("overloaded") ||
+    msg.includes("try again later")
   );
 }
 
+function isModelGone(err: unknown): boolean {
+  const msg = errorMessage(err);
+  return msg.includes("404") || msg.includes("not found");
+}
+
+function isFatal(err: unknown): boolean {
+  const msg = errorMessage(err);
+  return (
+    msg.includes("API_KEY_INVALID") ||
+    msg.includes("API key not valid") ||
+    msg.includes("PERMISSION_DENIED")
+  );
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function friendlyError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = errorMessage(err);
   if (msg.includes("429") || msg.includes("quota")) {
-    return "Gemini API rate limit reached. Wait a minute and try again.";
+    return "Gemini API rate limit reached. Wait 1–2 minutes and try again.";
+  }
+  if (
+    msg.includes("503") ||
+    msg.includes("high demand") ||
+    msg.includes("Service Unavailable") ||
+    msg.includes("try again later")
+  ) {
+    return "Gemini servers are busy right now. Please wait a minute and try again.";
   }
   if (msg.includes("404") || msg.includes("not found")) {
     return "Gemini model unavailable. Please try again later.";
   }
   if (msg.includes("API_KEY_INVALID") || msg.includes("API key not valid")) {
-    return "Invalid GEMINI_API_KEY. Check your key in .env and restart the dev server.";
+    return "Invalid GEMINI_API_KEY. Check your key in Vercel env vars or .env.";
   }
   if (msg.includes("truncated") || msg.includes("empty response")) {
-    return "AI response was incomplete. Please try again — a shorter resume works best.";
+    return "AI response was incomplete. Please try again with a shorter resume.";
   }
   return msg;
 }
@@ -155,42 +197,74 @@ function parseJsonResponse(raw: string): AnalysisResult {
 
 type GenerateResult = { text: string; finishReason?: string };
 
-async function generateWithFallback(
+async function callModel(
+  modelName: string,
   prompt: string,
   options: { json?: boolean; maxTokens?: number }
 ): Promise<GenerateResult> {
   const genAI = getClient();
+  const model = genAI.getGenerativeModel({
+    model: modelName,
+    generationConfig: {
+      temperature: 0.3,
+      maxOutputTokens: options.maxTokens ?? 8192,
+      ...(options.json ? { responseMimeType: "application/json" } : {}),
+    },
+  });
+
+  const result = await model.generateContent(prompt);
+  const text = result.response.text();
+  const finishReason = result.response.candidates?.[0]?.finishReason ?? undefined;
+
+  if (!text?.trim()) {
+    throw new Error("AI returned an empty response");
+  }
+
+  if (finishReason === "MAX_TOKENS" && options.json) {
+    throw new Error("AI response was truncated (token limit)");
+  }
+
+  return { text, finishReason };
+}
+
+async function generateWithFallback(
+  prompt: string,
+  options: { json?: boolean; maxTokens?: number }
+): Promise<GenerateResult> {
   let lastError: Error | null = null;
 
   for (const modelName of MODELS) {
-    try {
-      const model = genAI.getGenerativeModel({
-        model: modelName,
-        generationConfig: {
-          temperature: 0.3,
-          maxOutputTokens: options.maxTokens ?? 8192,
-          ...(options.json ? { responseMimeType: "application/json" } : {}),
-        },
-      });
+    for (let attempt = 0; attempt < RETRIES_PER_MODEL; attempt++) {
+      try {
+        const result = await callModel(modelName, prompt, options);
+        if (attempt > 0) {
+          console.log(`Gemini succeeded on ${modelName} after ${attempt + 1} attempts`);
+        }
+        return result;
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        const msg = lastError.message;
 
-      const result = await model.generateContent(prompt);
-      const text = result.response.text();
-      const finishReason =
-        result.response.candidates?.[0]?.finishReason ?? undefined;
+        console.warn(
+          `Gemini ${modelName} attempt ${attempt + 1}/${RETRIES_PER_MODEL} failed:`,
+          msg.slice(0, 120)
+        );
 
-      if (!text?.trim()) {
-        throw new Error("AI returned an empty response");
+        if (isFatal(err)) {
+          throw new Error(friendlyError(err));
+        }
+
+        if (isTransient(err) && attempt < RETRIES_PER_MODEL - 1) {
+          await sleep(RETRY_DELAYS_MS[attempt] ?? 4000);
+          continue;
+        }
+
+        if (isTransient(err) || isModelGone(err)) {
+          break;
+        }
+
+        break;
       }
-
-      if (finishReason === "MAX_TOKENS" && options.json) {
-        throw new Error("AI response was truncated (token limit)");
-      }
-
-      return { text, finishReason };
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-      console.warn(`Gemini model ${modelName} failed:`, lastError.message);
-      if (!isRetryable(err)) break;
     }
   }
 
