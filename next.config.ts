@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["pdf-parse", "pdfjs-dist"],
+  /* pdf-parse removed from server — extraction runs in the browser */
 };
 
 export default nextConfig;

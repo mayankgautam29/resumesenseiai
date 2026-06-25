@@ -47,7 +47,7 @@ export default function ResumeAnalyzer() {
   const handleFile = useCallback((f: File | null) => {
     if (!f) return;
     const name = f.name.toLowerCase();
-    if (!name.endsWith(".pdf") && !name.endsWith(".docx") && !name.endsWith(".doc")) {
+    if (!name.endsWith(".pdf") && !name.endsWith(".docx")) {
       setError("Please upload a PDF or DOCX file.");
       return;
     }
@@ -267,7 +267,7 @@ export default function ResumeAnalyzer() {
                   )}
                   <input
                     type="file"
-                    accept=".pdf,.doc,.docx"
+                    accept=".pdf,.docx"
                     className="hidden"
                     onChange={(e) => handleFile(e.target.files?.[0] ?? null)}
                   />
